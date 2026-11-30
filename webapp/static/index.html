@@ -2396,7 +2396,7 @@ async function loadInbox(force){
   setup.style.display="none"; split.style.display=""; msgShowList();
   if(force||!msgState.list.length) list.innerHTML=`<div class="msg-empty">Loading…</div>`;
   try{
-    const r=await fetch(`/api/mail/messages?folder=${msgState.folder}&top=30`);
+    const r=await fetch(`/api/mail/messages?folder=${msgState.folder}&days=30`);   // 30 days of history
     const d=await r.json();
     if(!d.configured){ split.style.display="none"; setup.style.display=""; setup.innerHTML=msgSetupHtml(); return; }
     msgState.loaded=true; msgState.acct=d.email; msgState.list=d.messages||[];
@@ -2580,7 +2580,10 @@ async function pollMail(){
     // auto-refresh the visible inbox list (skip while reading a message or in another folder)
     const mv=document.getElementById("msgview");
     if(mv && mv.classList.contains("active") && msgState.folder==="inbox" && msgState.sel===null){
-      msgState.loaded=true; msgState.acct=d.email; msgState.list=d.messages;
+      // merge: the poll carries only the newest 30, so keep the older 30-day history below them
+      const oldest=d.messages.length?d.messages[d.messages.length-1].received:"";
+      const older=msgState.list.filter(m=>oldest&&m.received<oldest);
+      msgState.loaded=true; msgState.acct=d.email; msgState.list=d.messages.concat(older);
       const acct=document.getElementById("msg-acct"); if(acct&&d.email) acct.textContent="— "+d.email;
       renderMsgList();
     }

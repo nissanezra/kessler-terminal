@@ -28,9 +28,11 @@ import json
 import os
 import re
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import aiohttp
+import yarl
 
 HERE = Path(__file__).resolve().parent
 CRED_FILE = HERE / ".mail_graph_creds"
@@ -260,7 +262,9 @@ async def _valid_access_token(session):
 async def _get(session, path, params=None):
     token = await _valid_access_token(session)
     headers = {"Authorization": f"Bearer {token}", "Accept": "application/json", **UA}
-    async with session.get(f"{GRAPH}{path}", params=params, headers=headers,
+    # a full URL (Graph @odata.nextLink) is sent verbatim: its skiptoken is pre-encoded
+    url = yarl.URL(path, encoded=True) if path.startswith("https://") else f"{GRAPH}{path}"
+    async with session.get(url, params=params, headers=headers,
                            timeout=aiohttp.ClientTimeout(total=25)) as r:
         body = await r.json(content_type=None)
         if r.status != 200:
@@ -289,13 +293,22 @@ def _addr(recipient):
     return {"name": ea.get("name"), "email": ea.get("address")}
 
 
-async def list_messages(session, folder="inbox", top=25):
-    """Latest message headers from a well-known folder (inbox / sentitems / drafts)."""
+async def list_messages(session, folder="inbox", top=25, days=None, cap=1000):
+    """Latest message headers from a well-known folder (inbox / sentitems / drafts).
+    With days=N: every message from the last N days (paged 100 at a time, up to cap)."""
     params = {"$top": str(top), "$orderby": "receivedDateTime desc",
               "$select": "subject,from,receivedDateTime,isRead,bodyPreview,hasAttachments"}
+    if days:
+        since = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        params["$top"] = "100"
+        params["$filter"] = f"receivedDateTime ge {since}"   # same prop as $orderby (Graph rule)
     data = await _get(session, f"{_base()}/mailFolders/{folder}/messages", params)
+    msgs = data.get("value", [])
+    while days and data.get("@odata.nextLink") and len(msgs) < cap:
+        data = await _get(session, data["@odata.nextLink"])   # full URL, own query
+        msgs += data.get("value", [])
     out = []
-    for m in data.get("value", []):
+    for m in msgs[:cap] if days else msgs:
         out.append({
             "id": m.get("id"),
             "subject": m.get("subject") or "(no subject)",

@@ -811,10 +811,11 @@ async def api_mail_messages(request):
     folder = request.query.get("folder", "inbox")
     try:
         top = max(1, min(int(request.query.get("top", 25)), 50))
+        days = max(0, min(int(request.query.get("days", 0)), 30)) or None   # history window
     except ValueError:
-        top = 25
+        top, days = 25, None
     try:
-        msgs = await mail.list_messages(request.app["session"], folder, top)
+        msgs = await mail.list_messages(request.app["session"], folder, top, days=days)
         return web.json_response({"configured": True, "folder": folder,
                                   "email": mail.account_email(), "messages": msgs})
     except Exception as e:
