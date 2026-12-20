@@ -146,6 +146,20 @@
   .econ-row .e-act.e-up{color:var(--green);} .econ-row .e-act.e-down{color:var(--red);}
   .econ-row .e-act.e-neu{color:var(--white);} .econ-row .e-act.e-due{color:#6f6f6f;font-weight:400;}
   .econ-row .e-cons{color:var(--dim);text-align:right;font-size:11px;}
+  .econ-sec .econ-row[onclick]{cursor:pointer;}
+  .econ-sec .econ-row[onclick]:hover{background:#1c1c1c;}
+  .econ-sec .econ-row[onclick]:hover .e-name{text-decoration:underline;}
+  #econ-pop{display:none;position:fixed;inset:0;z-index:900;background:rgba(0,0,0,.55);align-items:center;justify-content:center;}
+  #econ-pop.show{display:flex;}
+  #econ-pop .ep-box{background:#111;border:1px solid var(--amber);width:min(560px,92vw);max-height:84vh;overflow:auto;padding:12px 16px 16px;font-family:var(--mono);font-size:14px;line-height:1.45;}
+  #econ-pop .ep-hd{display:flex;justify-content:space-between;align-items:center;color:var(--amber);font-weight:700;gap:12px;}
+  #econ-pop .ep-res{margin:6px 0 2px;color:var(--white);}
+  #econ-pop .ep-res .up{color:var(--green);} #econ-pop .ep-res .down{color:var(--red);}
+  #econ-pop .dim{color:var(--dim);}
+  #econ-pop .ep-title{color:var(--white);font-weight:700;font-size:16px;margin-top:10px;}
+  #econ-pop .ep-src{color:var(--dim);font-size:12px;margin-bottom:4px;}
+  #econ-pop .ep-k{color:var(--amber);font-size:11px;font-weight:700;margin-top:10px;letter-spacing:.5px;}
+  #econ-pop .ep-v{color:var(--white);}
   /* ---- technical buy/sell gauge ---- */
   .g-head{color:var(--amber);font-weight:700;font-size:13px;padding:2px 0 6px;overflow:hidden;}
   .g-head .g-tk{color:var(--dim);font-weight:400;} .g-head .g-px{color:#fff;float:right;}
@@ -1281,13 +1295,13 @@ function renderEcon(){
   if(!_econData.length){
     h+=`<div class="econ-row"><span></span><span></span><span class="e-name e-due">No US releases today.</span><span></span><span></span></div>`;
   }
-  _econData.forEach(e=>{
+  _econData.forEach((e,i)=>{
     const arrow=e.state==="beat"?" ▲":e.state==="miss"?" ▼":"";
     const ac=e.state==="beat"?"e-up":e.state==="miss"?"e-down":e.state==="due"?"e-due":"e-neu";
     const imp=e.impact==="high"?"hi":e.impact==="medium"?"md":"lo";
     // dim only LOW-importance pending rows; high/medium always stand out (e.g. FOMC Minutes)
     const pend=(e.state==="due"||e.state==="event")&&imp==="lo";
-    h+=`<div class="econ-row${pend?" e-pending":""}">`
+    h+=`<div class="econ-row${pend?" e-pending":""}" onclick="showEconInfo(${i})" title="What is this report?">`
       +`<span class="e-dot ${imp}">●</span>`
       +`<span class="e-time">${esc(e.time)}</span>`
       +`<span class="e-name ${imp}">${esc(e.name)}</span>`
@@ -1298,6 +1312,310 @@ function renderEcon(){
   col.insertAdjacentHTML("beforeend",h);
 }
 fetchEcon();   // self-schedules: 15s burst around release times, 5 min otherwise
+/* ---- click a release -> what the report is (plain-English explainer) ----
+   [match, title, source + schedule, what it measures, why markets care, how a
+   stronger/hotter print usually moves things]. First match wins, so specific
+   names (ADP, Core CPI) come before general ones (Non-Farm, CPI). */
+const ECON_INFO=[
+ [/^ADP Non-Farm/i,"ADP National Employment Report","ADP Research · monthly, Wednesday before the jobs report",
+  "Private-sector job gains estimated from ADP's payroll-processing data.",
+  "A preview of Friday's official jobs report, though the two often disagree month to month.",
+  "Strong number: yields tend to rise, dollar firms. Weak: yields fall."],
+ [/^Non-Farm Employment Change/i,"Nonfarm Payrolls (Jobs Report)","Bureau of Labor Statistics · monthly, first Friday, 8:30a ET",
+  "Net number of jobs added or lost across the US economy last month, excluding farm workers. Prior months are revised.",
+  "The single most market-moving US release. It drives expectations for Fed rate moves.",
+  "Strong hiring: yields up, dollar up, rate cuts priced out. Weak hiring: yields down sharply."],
+ [/^Unemployment Rate/i,"Unemployment Rate","Bureau of Labor Statistics · monthly, with the jobs report",
+  "Share of the labor force that is jobless and actively looking for work (household survey).",
+  "Half of the Fed's mandate is maximum employment. A rising rate raises recession and rate-cut odds.",
+  "Higher rate (weaker): yields fall, cuts more likely. Lower rate: yields rise."],
+ [/Average Hourly Earnings/i,"Average Hourly Earnings","Bureau of Labor Statistics · monthly, with the jobs report",
+  "Change in the average hourly wage of private-sector workers.",
+  "Wage growth feeds services inflation, so the Fed watches it closely.",
+  "Hotter wages: yields up (inflation risk). Cooler: yields down."],
+ [/Continuing Jobless Claims|Continuing Claims/i,"Continuing Jobless Claims","Department of Labor · weekly, Thursday 8:30a ET",
+  "Number of people still collecting unemployment benefits after their first week.",
+  "Shows whether laid-off workers are finding new jobs quickly.",
+  "Rising claims (weaker): yields tend to fall. Falling claims: yields rise."],
+ [/Unemployment Claims|Jobless Claims/i,"Initial Jobless Claims","Department of Labor · weekly, Thursday 8:30a ET",
+  "New filings for unemployment benefits in the past week.",
+  "The most timely read on layoffs. A sustained rise is an early recession signal.",
+  "Fewer claims (stronger): yields up. More claims: yields down."],
+ [/JOLTS/i,"JOLTS Job Openings","Bureau of Labor Statistics · monthly, about 5 weeks after the month",
+  "Number of unfilled job openings, plus hires, quits and layoffs.",
+  "Measures labor demand. Openings per unemployed worker is a Fed favorite for labor-market tightness.",
+  "More openings: tighter labor market, yields up. Fewer: yields down."],
+ [/Challenger/i,"Challenger Job Cuts","Challenger, Gray & Christmas · monthly, early in the month",
+  "Announced layoffs by US employers, by industry and reason.",
+  "An early hint at layoffs before they show up in claims or payrolls.",
+  "More announced cuts (weaker): yields tend to fall. Usually a small market mover."],
+ [/^Core CPI/i,"Core CPI","Bureau of Labor Statistics · monthly, around the 10th-15th, 8:30a ET",
+  "Consumer prices excluding food and energy, the volatile parts.",
+  "The inflation number markets react to most. It shapes Fed rate expectations directly.",
+  "Hotter core: yields up sharply, dollar up, stocks down. Cooler: yields down."],
+ [/^CPI/i,"Consumer Price Index (CPI)","Bureau of Labor Statistics · monthly, around the 10th-15th, 8:30a ET",
+  "Change in prices consumers pay for a basket of goods and services, including food and energy.",
+  "Headline inflation. Drives TIPS breakevens, Social Security adjustments and Fed expectations.",
+  "Hotter: yields up, dollar up. Cooler: yields down."],
+ [/^Core PPI/i,"Core Producer Price Index","Bureau of Labor Statistics · monthly, near CPI week",
+  "Prices businesses receive for their goods and services, excluding food and energy.",
+  "Pipeline inflation. Some components feed directly into the Fed's preferred PCE gauge.",
+  "Hotter: yields up. Cooler: yields down."],
+ [/^PPI/i,"Producer Price Index (PPI)","Bureau of Labor Statistics · monthly, near CPI week",
+  "Prices received by domestic producers, a wholesale-level inflation measure.",
+  "Rising producer costs can pass through to consumer prices later.",
+  "Hotter: yields up. Cooler: yields down."],
+ [/^Core PCE/i,"Core PCE Price Index","Bureau of Economic Analysis · monthly, end of month",
+  "Personal consumption prices excluding food and energy.",
+  "The Fed's preferred inflation measure; its 2% target is set on PCE. Usually well anticipated after CPI and PPI.",
+  "Hotter: yields up. Cooler: yields down."],
+ [/PCE Price Index/i,"PCE Price Index","Bureau of Economic Analysis · monthly, end of month",
+  "Prices of everything households consume, including food and energy.",
+  "Headline version of the Fed's preferred inflation gauge.",
+  "Hotter: yields up. Cooler: yields down."],
+ [/Personal Spending/i,"Personal Spending","Bureau of Economic Analysis · monthly, with PCE",
+  "Change in what households spend. Consumption is about two-thirds of US GDP.",
+  "Shows whether the consumer is holding up.",
+  "Stronger spending: yields up. Weaker: yields down."],
+ [/Personal Income/i,"Personal Income","Bureau of Economic Analysis · monthly, with PCE",
+  "Change in total household income from wages, investments and government transfers.",
+  "Income growth supports future spending.",
+  "Stronger: mildly higher yields. Usually a small mover."],
+ [/GDP Price Index/i,"GDP Price Index","Bureau of Economic Analysis · quarterly, with GDP",
+  "Inflation measure covering everything in GDP.",
+  "A broad inflation check alongside the growth number.",
+  "Hotter: yields up."],
+ [/GDP/i,"Gross Domestic Product (GDP)","Bureau of Economic Analysis · quarterly (advance, second, third estimates)",
+  "Total output of the US economy, annualized quarterly growth rate.",
+  "The broadest scorecard of growth. Advance estimate moves markets most; later revisions less.",
+  "Stronger growth: yields up, dollar up. Weaker: yields down, recession talk rises."],
+ [/^Core Retail Sales/i,"Core Retail Sales","Census Bureau · monthly, mid-month",
+  "Retail sales excluding autos, which swing a lot month to month.",
+  "A cleaner read on underlying consumer demand.",
+  "Stronger: yields up. Weaker: yields down."],
+ [/Retail Sales/i,"Retail Sales","Census Bureau · monthly, mid-month, 8:30a ET",
+  "Change in total sales at stores, restaurants and online retailers.",
+  "A major read on the consumer, the engine of the economy.",
+  "Stronger: yields up, dollar up. Weaker: yields down."],
+ [/ISM Manufacturing Prices/i,"ISM Manufacturing Prices Paid","Institute for Supply Management · monthly, 1st business day",
+  "Share of factory purchasing managers reporting higher input prices. Above 50 = prices rising.",
+  "Early warning for goods inflation.",
+  "Higher: inflation worry, yields up."],
+ [/ISM Services Prices/i,"ISM Services Prices Paid","Institute for Supply Management · monthly, 3rd business day",
+  "Share of services firms reporting higher input prices. Above 50 = prices rising.",
+  "Services inflation is the sticky part the Fed worries about most.",
+  "Higher: yields up."],
+ [/ISM Manufacturing PMI/i,"ISM Manufacturing PMI","Institute for Supply Management · monthly, 1st business day, 10:00a ET",
+  "Survey of factory purchasing managers on orders, output, jobs and prices. Above 50 = expanding, below 50 = contracting.",
+  "The best-known gauge of US industry, with a long track record.",
+  "Stronger (higher): yields up. Weaker: yields down."],
+ [/ISM Services PMI/i,"ISM Services PMI","Institute for Supply Management · monthly, 3rd business day, 10:00a ET",
+  "Survey of services-sector purchasing managers. Above 50 = expanding. Services are most of the US economy.",
+  "Broad read on business activity outside manufacturing, including a prices-paid component.",
+  "Stronger: yields up. Weaker: yields down."],
+ [/Manufacturing PMI/i,"S&P Global Manufacturing PMI","S&P Global · monthly (flash late month, final 1st business day)",
+  "Survey of factory purchasing managers. Above 50 = expanding. The flash estimate comes about a week before month-end.",
+  "Earlier than ISM, so it gives a first look at the month. The final reading rarely moves markets.",
+  "Stronger: yields up. Weaker: yields down."],
+ [/Services PMI/i,"S&P Global Services PMI","S&P Global · monthly (flash late month, final 3rd business day)",
+  "Survey of services-sector purchasing managers. Above 50 = expanding.",
+  "Early read on services activity. The final reading rarely moves markets.",
+  "Stronger: yields up. Weaker: yields down."],
+ [/Chicago PMI/i,"Chicago PMI","MNI / ISM-Chicago · monthly, last business day",
+  "Business activity survey for the Chicago region. Above 50 = expanding.",
+  "Sometimes read as a preview of the national ISM, though it is volatile.",
+  "Stronger: mildly higher yields. Usually a small mover."],
+ [/Empire State/i,"Empire State Manufacturing Index","New York Fed · monthly, mid-month",
+  "Survey of New York State manufacturers. Above 0 = improving conditions.",
+  "First regional factory survey of each month.",
+  "Stronger: yields up a bit. Small to medium mover."],
+ [/Philly Fed|Philadelphia Fed/i,"Philadelphia Fed Manufacturing Index","Philadelphia Fed · monthly, 3rd Thursday",
+  "Survey of manufacturers in the Philadelphia district. Above 0 = improving.",
+  "Watched as an early read on national factory activity.",
+  "Stronger: yields up a bit."],
+ [/Richmond/i,"Richmond Fed Manufacturing Index","Richmond Fed · monthly, 4th Tuesday",
+  "Survey of manufacturers in the Fifth District. Above 0 = improving.",
+  "Regional factory read. Usually a small mover.",
+  "Stronger: yields up slightly."],
+ [/UoM Inflation Expectations/i,"UMich Inflation Expectations","University of Michigan · twice monthly (prelim and final)",
+  "What consumers expect inflation to be over the next year (and 5-10 years).",
+  "The Fed watches long-run expectations for signs inflation is becoming entrenched.",
+  "Higher expectations: yields up."],
+ [/UoM Consumer Sentiment/i,"UMich Consumer Sentiment","University of Michigan · twice monthly (prelim and final)",
+  "Survey of how consumers feel about their finances and the economy.",
+  "Mood can lead spending. Includes the inflation-expectations readings.",
+  "Stronger: mildly higher yields."],
+ [/CB Consumer Confidence|Consumer Confidence/i,"Conference Board Consumer Confidence","The Conference Board · monthly, last Tuesday",
+  "Survey of consumer views on business conditions, jobs and income.",
+  "Its jobs-plentiful vs jobs-hard-to-get gap is a labor-market tell.",
+  "Stronger: mildly higher yields."],
+ [/RCM\/TIPP|Economic Optimism/i,"RCM/TIPP Economic Optimism Index","TIPP · monthly, early month",
+  "Poll of Americans' economic outlook. Above 50 = optimistic.",
+  "An early sentiment read. Rarely moves markets.",
+  "Minimal market impact."],
+ [/Core Durable Goods/i,"Core Durable Goods Orders","Census Bureau · monthly, late month",
+  "Orders for long-lasting goods excluding transportation (aircraft orders swing wildly).",
+  "Proxy for business investment plans.",
+  "Stronger: yields up. Weaker: yields down."],
+ [/Durable Goods/i,"Durable Goods Orders","Census Bureau · monthly, late month",
+  "New orders for goods meant to last three years or more, like machinery and aircraft.",
+  "Shows business and consumer demand for big-ticket items. Volatile because of Boeing orders.",
+  "Stronger: yields up."],
+ [/Factory Orders/i,"Factory Orders","Census Bureau · monthly, about a week after durable goods",
+  "Orders for all manufactured goods, durable and non-durable.",
+  "Mostly known already from the durable goods report, so a small mover.",
+  "Minimal market impact."],
+ [/Industrial Production/i,"Industrial Production","Federal Reserve · monthly, mid-month",
+  "Output of factories, mines and utilities.",
+  "Measures real activity in the goods economy.",
+  "Stronger: yields up a bit."],
+ [/Capacity Utilization/i,"Capacity Utilization","Federal Reserve · monthly, with industrial production",
+  "Share of industrial capacity in use.",
+  "High utilization can signal inflation pressure.",
+  "Higher: yields up a bit."],
+ [/Housing Starts/i,"Housing Starts","Census Bureau · monthly, mid-month",
+  "Number of new homes on which construction began.",
+  "Housing is very rate-sensitive, so it shows how high mortgage rates are biting.",
+  "Stronger: yields up slightly."],
+ [/Building Permits/i,"Building Permits","Census Bureau · monthly, with housing starts",
+  "Permits issued for new home construction, a lead on future starts.",
+  "Forward-looking housing indicator.",
+  "Stronger: yields up slightly."],
+ [/Existing Home Sales/i,"Existing Home Sales","National Association of Realtors · monthly",
+  "Closed sales of previously owned homes, plus the median price.",
+  "Most US home sales. Shows the effect of mortgage rates on demand.",
+  "Small market mover."],
+ [/New Home Sales/i,"New Home Sales","Census Bureau · monthly",
+  "Sales of newly built single-family homes.",
+  "Volatile but timely housing-demand read.",
+  "Small market mover."],
+ [/Pending Home Sales/i,"Pending Home Sales","National Association of Realtors · monthly",
+  "Contracts signed on existing homes, which close a month or two later.",
+  "Leads existing home sales.",
+  "Small market mover."],
+ [/\bHPI\b|Home Price|Case-Shiller|CS Composite/,"Home Price Index","S&P CoreLogic Case-Shiller / FHFA · monthly, 2-month lag",
+  "Change in US home prices.",
+  "Housing wealth effect and a slow input into shelter inflation.",
+  "Minimal market impact."],
+ [/Construction Spending/i,"Construction Spending","Census Bureau · monthly, 1st business day",
+  "Total spending on residential, commercial and public construction.",
+  "Feeds the investment piece of GDP.",
+  "Minimal market impact."],
+ [/Trade Balance|Goods Trade/i,"Trade Balance","Census Bureau / BEA · monthly",
+  "Exports minus imports. Negative = deficit.",
+  "Affects GDP math and the dollar, and matters more when tariffs are in the news.",
+  "Smaller deficit: mildly dollar-positive."],
+ [/Import Prices/i,"Import Prices","Bureau of Labor Statistics · monthly",
+  "Change in prices of goods bought from abroad.",
+  "Shows imported inflation, including tariff and dollar effects.",
+  "Hotter: yields up slightly."],
+ [/Employment Cost Index/i,"Employment Cost Index","Bureau of Labor Statistics · quarterly",
+  "Total cost of employee compensation, wages plus benefits.",
+  "The Fed's preferred measure of labor costs because it adjusts for job mix.",
+  "Hotter: yields up."],
+ [/Unit Labor Costs/i,"Unit Labor Costs","Bureau of Labor Statistics · quarterly",
+  "Labor cost per unit of output.",
+  "Rising unit labor costs can squeeze margins or push prices higher.",
+  "Higher: yields up slightly."],
+ [/Productivity/i,"Nonfarm Productivity","Bureau of Labor Statistics · quarterly",
+  "Output per hour worked.",
+  "Higher productivity lets wages grow without inflation.",
+  "Small market mover."],
+ [/Business Inventories|Wholesale Inventories/i,"Inventories","Census Bureau · monthly",
+  "Change in goods held by businesses.",
+  "Inventory swings feed into GDP calculations.",
+  "Minimal market impact."],
+ [/Federal Budget|Treasury Budget/i,"Federal Budget Balance","US Treasury · monthly",
+  "Government receipts minus outlays for the month.",
+  "Bigger deficits mean more Treasury issuance, which matters for bond supply.",
+  "Wider deficit: can weigh on bonds over time."],
+ [/\bTIC\b/,"TIC Long-Term Purchases","US Treasury · monthly, about a 6-week lag",
+  "Net foreign buying of long-term US securities, including Treasuries.",
+  "Tracks foreign demand for US debt.",
+  "Minimal immediate impact."],
+ [/Vehicle Sales/i,"Total Vehicle Sales","Industry data · monthly, early month",
+  "Annualized pace of new car and truck sales.",
+  "A big-ticket consumer spending read.",
+  "Minimal market impact."],
+ [/Crude Oil Inventories/i,"EIA Crude Oil Inventories","Energy Information Administration · weekly, Wednesday 10:30a ET",
+  "Weekly change in US commercial crude oil stocks, in millions of barrels.",
+  "Moves oil prices, which feed into inflation expectations.",
+  "Bigger draw (fall in stocks): oil up. Build: oil down."],
+ [/API Weekly/i,"API Weekly Crude Stocks","American Petroleum Institute · weekly, Tuesday 4:30p ET",
+  "Industry estimate of US crude inventories, a day before the official EIA number.",
+  "Preview of Wednesday's EIA report.",
+  "Moves oil after hours; minimal for bonds."],
+ [/Natural Gas Storage/i,"EIA Natural Gas Storage","Energy Information Administration · weekly, Thursday 10:30a ET",
+  "Weekly change in US natural gas in storage, in billion cubic feet.",
+  "Drives natural gas prices.",
+  "Smaller injection or bigger draw: gas prices up."],
+ [/FOMC (Meeting )?Minutes/i,"FOMC Meeting Minutes","Federal Reserve · 3 weeks after each Fed meeting, 2:00p ET",
+  "Detailed record of the Fed's last policy meeting.",
+  "Shows how divided officials are and what might change their minds.",
+  "Hawkish tone: yields up. Dovish: yields down."],
+ [/Economic Projections|Dot Plot/i,"FOMC Economic Projections (Dot Plot)","Federal Reserve · 4 times a year, with the rate decision",
+  "Officials' forecasts for rates, growth, unemployment and inflation.",
+  "The dot plot shows where the Fed expects rates to go.",
+  "Fewer projected cuts: yields up."],
+ [/FOMC Press Conference/i,"Fed Chair Press Conference","Federal Reserve · 2:30p ET after each rate decision",
+  "The Fed Chair explains the decision and takes questions.",
+  "Tone and wording often move markets more than the decision itself.",
+  "Hawkish: yields up, stocks down. Dovish: the reverse."],
+ [/Federal Funds Rate|FOMC Statement|Interest Rate Decision/i,"Fed Rate Decision","Federal Reserve · 8 meetings a year, 2:00p ET",
+  "The Fed's target range for overnight rates, plus its policy statement.",
+  "The most important event for bonds. Sets the base for every other rate.",
+  "A hike or fewer-than-expected cuts: yields up, dollar up. More cuts: yields down."],
+ [/Beige Book/i,"Fed Beige Book","Federal Reserve · 8 times a year, 2 weeks before each meeting",
+  "Anecdotal summary of economic conditions in each of the 12 Fed districts.",
+  "Color on what businesses are seeing on the ground.",
+  "Usually a small mover."],
+ [/Speaks|Testifies|Remarks/i,"Fed or Official Speaking","Scheduled speech or testimony",
+  "A Fed official (or Treasury official) speaking publicly.",
+  "Markets listen for hints on rate cuts or hikes. The Chair and voting members matter most.",
+  "Hawkish remarks: yields up. Dovish: yields down."],
+ [/Auction/i,"Treasury Auction","US Treasury · per the auction calendar, 1:00p ET",
+  "Sale of new Treasury debt. Watch the high yield vs the when-issued yield (tail or stop-through) and bid-to-cover.",
+  "Shows how much demand there is for US government debt.",
+  "Weak auction (tail): yields up. Strong (stop-through): yields down."],
+ [/Currency Report/i,"Treasury Currency Report","US Treasury · twice a year",
+  "Treasury's review of trading partners' currency policies, including any currency-manipulator labels.",
+  "Can stir trade tensions and move the dollar against named currencies.",
+  "Usually a small mover unless a country is labeled a manipulator."],
+ [/Bank Holiday/i,"Bank Holiday","",
+  "US banks and bond markets closed or closing early.",
+  "Thin trading, and no data releases.",
+  "No market impact."],
+];
+function econInfo(name){
+  for(const r of ECON_INFO) if(r[0].test(name)) return {title:r[1],src:r[2],what:r[3],why:r[4],move:r[5]};
+  return null;
+}
+function showEconInfo(i){
+  const e=_econData&&_econData[i]; if(!e) return;
+  const info=econInfo(e.name);
+  let pop=document.getElementById("econ-pop");
+  if(!pop){ pop=document.createElement("div"); pop.id="econ-pop";
+    pop.addEventListener("click",ev=>{ if(ev.target===pop) pop.classList.remove("show"); });
+    document.body.appendChild(pop); }
+  const res=e.state==="beat"?`<span class="up">Stronger than forecast ▲</span>`
+          :e.state==="miss"?`<span class="down">Weaker than forecast ▼</span>`
+          :e.state==="neutral"?`<span>In line with forecast</span>`
+          :e.state==="due"?`<span class="dim">Not released yet</span>`:"";
+  const nums=(e.actual&&e.actual!=="due"?`Actual <b>${esc(e.actual)}</b>`:"")
+    +(e.cons?`${e.actual&&e.actual!=="due"?" · ":""}Forecast <b>${esc(e.cons.replace(/^e /,""))}</b>`:"");
+  pop.innerHTML=`<div class="ep-box">
+    <div class="ep-hd"><span>${esc(e.time)}  ${esc(e.name)}</span><button class="btn" onclick="document.getElementById('econ-pop').classList.remove('show')">✕</button></div>
+    ${nums||res?`<div class="ep-res">${nums}${nums&&res?"  ":""}${res}</div>`:""}
+    ${info?`<div class="ep-title">${esc(info.title)}</div>
+      ${info.src?`<div class="ep-src">${esc(info.src)}</div>`:""}
+      <div class="ep-k">WHAT IT IS</div><div class="ep-v">${esc(info.what)}</div>
+      <div class="ep-k">WHY IT MATTERS</div><div class="ep-v">${esc(info.why)}</div>
+      <div class="ep-k">TYPICAL MARKET READ</div><div class="ep-v">${esc(info.move)}</div>`
+    :`<div class="ep-v dim">No description on file for this release yet.</div>`}
+  </div>`;
+  pop.classList.add("show");
+}
+document.addEventListener("keydown",ev=>{ if(ev.key==="Escape"){ const p=document.getElementById("econ-pop"); if(p) p.classList.remove("show"); } });
 /* ---- technical buy/sell gauge (mechanical indicator read) ---- */
 function _gaugeArc(cx,cy,r,a1,a2){
   const p=a=>[cx+r*Math.cos(a*Math.PI/180), cy-r*Math.sin(a*Math.PI/180)];

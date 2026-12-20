@@ -1010,13 +1010,77 @@ def _opt_contract(cp, row, pfx, K, S, T):
             "volume": _optint(row.get(pfx + "Volume")), "dte": round(T * 365)}
 
 
+# Cboe's own delayed chain (cdn-api.cboe.com): free, no key, every expiration with the
+# exchange's IV + greeks. Primary source since Nasdaq's bot filter started dropping
+# non-browser clients (Dec 2026). Cloudflare needs the browser UA + cboe.com Origin/Referer.
+CBOE_OPT = "https://cdn-api.cboe.com/api/global/delayed_quotes/options/{t}.json"
+CBOE_HDR = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+                          "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Accept": "application/json, text/plain, */*",
+            "Origin": "https://www.cboe.com", "Referer": "https://www.cboe.com/"}
+_CBOE_INDEX = {"SPX", "NDX", "RUT", "VIX", "DJX", "XSP", "OEX", "XND", "MRUT"}   # "_SPX" on Cboe
+
+
+async def _cboe_option_chain(session, sym):
+    """Calls for every live expiration from Cboe, in fetch_option_chain's shape; None on failure."""
+    key = sym.lstrip(".$^")
+    key = "_" + key if key in _CBOE_INDEX else key
+    try:
+        async with session.get(CBOE_OPT.format(t=quote(key)), headers=CBOE_HDR,
+                               timeout=aiohttp.ClientTimeout(total=30)) as r:
+            if r.status != 200:
+                return None
+            d = (await r.json(content_type=None)).get("data") or {}
+    except Exception:
+        return None
+    opts = d.get("options") or []
+    if not opts:
+        return None
+    today = datetime.now().strftime("%Y-%m-%d")
+    exps = {}
+    for o in opts:
+        m = re.match(r"^(.*?)(\d{6})([CP])(\d{8})$", o.get("option") or "")
+        if not m or m.group(3) != "C":           # the Options view shows CALLS only
+            continue
+        e = m.group(2)
+        iso = f"20{e[:2]}-{e[2:4]}-{e[4:]}"
+        if iso < today:                          # Cboe keeps just-expired series a few days
+            continue
+        K = int(m.group(4)) / 1000
+        calls = exps.setdefault(iso, {})
+        if K in calls:                           # SPX + SPXW share dates: keep the first
+            continue
+        bid, ask = _optnum(o.get("bid")), _optnum(o.get("ask"))
+        last = _optnum(o.get("last_trade_price"))
+        mid = (bid + ask) / 2 if (bid is not None and ask) else last
+        iv = _optnum(o.get("iv"))
+        r3 = lambda v, n=3: round(v, n) if v is not None else None    # noqa: E731
+        calls[K] = {"symbol": o.get("option"), "strike": K, "bid": bid, "ask": ask, "last": last,
+                    "mark": r3(mid, 2), "delta": r3(_optnum(o.get("delta"))),
+                    "gamma": r3(_optnum(o.get("gamma")), 4), "theta": r3(_optnum(o.get("theta"))),
+                    "vega": r3(_optnum(o.get("vega"))),
+                    "iv": round(iv * 100, 1) if iv else None,   # 0 = Cboe had no IV
+                    "oi": _optint(o.get("open_interest")), "volume": _optint(o.get("volume")),
+                    "dte": (datetime.fromisoformat(iso) - datetime.fromisoformat(today)).days}
+    return {"symbol": sym, "underlyingPrice": _optnum(d.get("current_price")), "isDelayed": True,
+            "source": "Cboe (delayed ~15 min)",
+            "expirations": [{"exp": e, "calls": [calls[k] for k in sorted(calls)], "puts": []}
+                            for e, calls in sorted(exps.items()) if calls]}
+
+
 async def fetch_option_chain(session, symbol, max_exps=None):
-    """Full option chain via Nasdaq (free, delayed). Same shape as the Schwab chain,
-    with IV + greeks computed via Black-Scholes."""
+    """Full option chain: Cboe first (free, delayed, exchange greeks), then Nasdaq (free,
+    delayed, IV + greeks computed via Black-Scholes). Same shape as the Schwab chain."""
     sym = symbol.upper()
     hit = _OPT_CACHE.get(sym)
     if hit and (time.time() - hit[0]) < _OPT_TTL:
         return hit[1]
+    cboe = await _cboe_option_chain(session, sym)
+    if cboe and cboe["expirations"]:
+        if max_exps:
+            cboe["expirations"] = cboe["expirations"][:max_exps]
+        _OPT_CACHE[sym] = (time.time(), cboe)
+        return cboe
     # a symbol is exactly one asset class, but we don't know which — fire all three at
     # once and take whichever returns rows (≈ one request's latency, not three).
     async def _try(ac):
@@ -1026,7 +1090,7 @@ async def fetch_option_chain(session, symbol, max_exps=None):
         try:
             async with session.get(NASDAQ_OPT.format(t=sym), params=params,
                                    headers=NASDAQ_HDR, ssl=NASDAQ_SSL,
-                                   timeout=aiohttp.ClientTimeout(total=20)) as r:
+                                   timeout=aiohttp.ClientTimeout(total=8)) as r:
                 if r.status != 200:
                     return None
                 d = await r.json(content_type=None)
