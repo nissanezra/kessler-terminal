@@ -289,12 +289,12 @@ async def _econ_nasdaq_map(session, today, fresh=False):
     if _NAS_CACHE["map"] and _time.time() - _NAS_CACHE["t"] < ttl:
         return _NAS_CACHE["map"]
     nmap = []
-    for off in (0, -1, 1):
+    for off in ((0, -1, 1) if not td.nasdaq_down() else ()):   # skip while Nasdaq is blocking
         d = (datetime.strptime(today, "%Y-%m-%d") + timedelta(days=off)).strftime("%Y-%m-%d")
         try:
             async with session.get(NASDAQ_ECON, params={"date": d}, headers=_ECON_UA,
                                    ssl=td.NASDAQ_SSL,
-                                   timeout=aiohttp.ClientTimeout(total=12)) as r:
+                                   timeout=aiohttp.ClientTimeout(total=6)) as r:
                 if r.status != 200:
                     continue
                 nd = await r.json(content_type=None)
@@ -304,6 +304,9 @@ async def _econ_nasdaq_map(session, today, fresh=False):
                 a = (x.get("actual") or "").replace("&nbsp;", "").replace("\xa0", " ").strip()
                 if a:
                     nmap.append((_econ_tokens(x.get("eventName") or ""), a))
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            td.nasdaq_failed()
+            break
         except Exception:
             pass
     if nmap:                         # keep the prior map if a fetch blipped

@@ -94,6 +94,19 @@ NASDAQ_HDR = {"User-Agent": "Mozilla/5.0", "Accept": "application/json",
 # Nasdaq's Akamai edge 403s Python's default TLS handshake (curl/browsers pass). A
 # browser-style TLS 1.2 cipher list changes the fingerprint enough to get through.
 # Pass ssl=NASDAQ_SSL on every api.nasdaq.com request.
+# Circuit breaker: since Dec 2026 Nasdaq often hangs non-browser clients until the
+# timeout. After one failure, skip Nasdaq for 15 min so nothing stalls on it repeatedly.
+_NASDAQ_DOWN = {"until": 0.0}
+
+
+def nasdaq_down():
+    return time.time() < _NASDAQ_DOWN["until"]
+
+
+def nasdaq_failed():
+    _NASDAQ_DOWN["until"] = time.time() + 900
+
+
 NASDAQ_SSL = ssl.create_default_context()
 NASDAQ_SSL.set_ciphers("ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:"
                        "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:"
@@ -441,8 +454,12 @@ CNBC_CHART = "https://webql-redesign.cnbcfm.com/graphql"
 _CNBC_HASH = "9e1670c29a10707c417a1efd327d4b2b1d456b77f1426e7e84fb7d399416bb6b"
 # CNBC's timeRange tokens over-deliver (1Y≈2yr daily, 5Y≈10yr weekly); we fetch a token
 # that comfortably covers the window, then trim to the requested timeframe below.
-_CNBC_TF = {"1D": "1D", "1W": "1Y", "1M": "1Y", "3M": "1Y", "6M": "1Y", "1Y": "1Y",
+# Tokens: 1M≈1yr daily, 3M≈2yr daily, 6M≈3yr daily, 1Y≈2yr daily, 5Y≈10yr weekly, ALL=coarse.
+# "1Y" intermittently returns 0 bars (Dec 2026), so lead with "3M" (same 2yr daily) and,
+# if a token comes back empty, try the alternates that cover the same window.
+_CNBC_TF = {"1D": "1D", "1W": "3M", "1M": "3M", "3M": "3M", "6M": "3M", "1Y": "3M",
             "5Y": "5Y", "10Y": "5Y", "ALL": "ALL"}
+_CNBC_ALT = {"1D": ["5D"], "3M": ["1Y", "6M"], "6M": ["3M"], "5Y": ["ALL"], "ALL": ["5Y"]}
 
 
 async def _cnbc_hist(session, symbol, tf="1Y", custom=None):
@@ -450,13 +467,14 @@ async def _cnbc_hist(session, symbol, tf="1Y", custom=None):
     if custom:
         # Pick a token WIDE enough to cover the requested window, then filter below.
         # ("5Y" only reaches ~10yr, so a 1981-start range needs "ALL".)
+        # The token is chosen by how far back the window STARTS (each token reaches back
+        # from today), not by the window's length: 2007-2009 needs "ALL".
         frm, to = custom
         try:
-            span = (datetime.fromisoformat(to) - datetime.fromisoformat(frm)).days / 365.25
+            back = (datetime.now() - datetime.fromisoformat(frm)).days / 365.25
         except Exception:
-            span = 2
-        time_range = ("1Y" if span <= 2 else "6M" if span <= 3
-                      else "5Y" if span <= 10 else "ALL")
+            back = 2
+        time_range = "3M" if back <= 1.9 else "6M" if back <= 2.9 else "5Y" if back <= 9.5 else "ALL"
     else:
         time_range = _CNBC_TF.get(tf, "1Y")
     params = {"operationName": "getQuoteChartData",
@@ -464,10 +482,13 @@ async def _cnbc_hist(session, symbol, tf="1Y", custom=None):
               "extensions": json.dumps(
                   {"persistedQuery": {"version": 1, "sha256Hash": _CNBC_HASH}})}
     pbars = []
-    for attempt in range(3):                       # CNBC occasionally 200s with 0 bars
+    # CNBC occasionally 200s with 0 bars: retry the token once, then its alternates
+    tokens = [time_range, time_range] + _CNBC_ALT.get(time_range, [])
+    for attempt, tok in enumerate(tokens):
+        params["variables"] = json.dumps({"symbol": symbol, "timeRange": tok})
         try:
             async with session.get(CNBC_CHART, params=params, headers=UA,
-                                   timeout=aiohttp.ClientTimeout(total=15)) as r:
+                                   timeout=aiohttp.ClientTimeout(total=8)) as r:
                 if r.status == 200:
                     d = await r.json(content_type=None)
                     pbars = (((d.get("data") or {}).get("chartData") or {})
@@ -476,8 +497,8 @@ async def _cnbc_hist(session, symbol, tf="1Y", custom=None):
                         break
         except Exception:
             pass
-        if attempt < 2:
-            await asyncio.sleep(0.5 * (attempt + 1))
+        if attempt == 0:                           # brief pause before the same-token retry
+            await asyncio.sleep(0.4)
     intraday = (tf == "1D")
 
     def _num(v):                                    # yields come as "4.641%"; strip it
@@ -524,6 +545,28 @@ async def _cnbc_hist(session, symbol, tf="1Y", custom=None):
     return bars
 
 
+_CNBC_INDEX = {"COMP": ".IXIC", "NDX": ".NDX", "SOX": ".SOX"}
+
+
+async def _sa_custom(session, ticker, frm, to):
+    """Daily bars for a date window from StockAnalysis (fast, reliable), using the
+    smallest range token that reaches back to `frm`; CNBC for anything past 10 years."""
+    try:
+        back = (datetime.now() - datetime.fromisoformat(frm)).days / 365.25
+    except ValueError:
+        back = 1
+    bars = []
+    if back <= 9.9:
+        try:
+            bars = await _sa_hist(session, ticker, "1Y" if back <= 0.95 else "5Y" if back <= 4.9 else "10Y")
+        except Exception:
+            bars = []
+        bars = [b for b in bars if frm <= b["t"] <= to]
+    if not bars:
+        bars = await _cnbc_hist(session, ticker, "1Y", (frm, to))
+    return bars
+
+
 async def fetch_history(session, ticker, tf="1Y", custom=None):
     """Return list of bars (dicts with t label and c close; o/h/l when available).
 
@@ -548,8 +591,8 @@ async def fetch_history(session, ticker, tf="1Y", custom=None):
     scale = 1
     if idx:
         kind, sym = idx[0], idx[1]
-        if kind == "nasdaq":
-            return await _nasdaq_index_hist(session, sym, tf, custom)
+        if kind == "nasdaq":                      # Nasdaq now blocks non-browsers -> CNBC
+            return await _cnbc_hist(session, _CNBC_INDEX.get(sym, "." + sym), tf, custom)
         scale = idx[3] if len(idx) > 3 else 1     # proxy ETF -> index-level scale (DIA*100 etc.)
         ticker = sym   # proxy ETF -> fetch like a normal stock below
     elif ticker[:1] in (".", "@") or ticker.upper().endswith(_FOREIGN_SUFFIXES):
@@ -559,18 +602,23 @@ async def fetch_history(session, ticker, tf="1Y", custom=None):
         if is_crypto(ticker):
             bars = await _binance_custom(session, ticker, custom[0], custom[1])
         else:
-            bars = await _nasdaq_daily(session, ticker, custom[0], custom[1])
+            bars = await _sa_custom(session, ticker, custom[0], custom[1])
     elif is_crypto(ticker):
         bars = await _binance_hist(session, ticker, tf)
     elif tf == "1D":
-        bars = await _nasdaq_intraday(session, ticker)
+        # CNBC minute bars; keep 4:00 AM on (CNBC also carries the overnight session)
+        bars = [b for b in await _cnbc_hist(session, ticker, "1D")
+                if datetime.strptime(b["t"], "%I:%M %p").hour >= 4]
     elif tf == "ALL":
-        # full available history (StockAnalysis caps at 10Y; Nasdaq goes back decades)
-        today = datetime.now().strftime("%Y-%m-%d")
-        bars = await _nasdaq_daily(session, ticker, "1970-01-01", today)
-        if not bars:                              # fall back to StockAnalysis 10Y
-            sarange, tail = SA_TF.get("ALL", ("1Y", None))
-            bars = await _sa_hist(session, ticker, sarange, tail)
+        # StockAnalysis daily caps at 10Y; prepend CNBC's coarse full history before that
+        bars = await _sa_hist(session, ticker, "10Y")
+        try:
+            old = await _cnbc_hist(session, ticker, "ALL")
+        except Exception:
+            old = []
+        if bars and old:
+            bars = [b for b in old if b["t"] < bars[0]["t"]] + bars
+        bars = bars or old
     else:
         sarange, tail = SA_TF.get(tf, ("1Y", None))
         bars = await _sa_hist(session, ticker, sarange, tail)
@@ -1100,14 +1148,18 @@ async def fetch_option_chain(session, symbol, max_exps=None):
                 return None
             m = re.search(r"\$([\d,]+\.?\d*)", str(data.get("lastTrade") or ""))
             return rr, (float(m.group(1).replace(",", "")) if m else None)
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            nasdaq_failed()
+            return None
         except Exception:
             return None
 
     rows, under = None, None
-    for res in await asyncio.gather(*(_try(ac) for ac in ("stocks", "etf", "index"))):
-        if res:
-            rows, under = res
-            break
+    if not nasdaq_down():
+        for res in await asyncio.gather(*(_try(ac) for ac in ("stocks", "etf", "index"))):
+            if res:
+                rows, under = res
+                break
     out = {"symbol": sym, "underlyingPrice": under, "isDelayed": True,
            "source": "Nasdaq (delayed ~15 min)", "expirations": []}
     if not rows:
@@ -1143,13 +1195,16 @@ async def fetch_option_chain(session, symbol, max_exps=None):
 
 async def fetch_institutional_holders(session, ticker, top=15):
     """Top institutional holders of a stock + % institutional ownership."""
+    if nasdaq_down():
+        return None
     try:
         async with session.get(
             NASDAQ_INST.format(t=ticker.upper()),
             params={"limit": str(top), "type": "TOTAL",
                     "sortColumn": "marketValue", "sortOrder": "DESC"},
-            headers=NASDAQ_HDR, ssl=NASDAQ_SSL, timeout=aiohttp.ClientTimeout(total=12)) as r:
+            headers=NASDAQ_HDR, ssl=NASDAQ_SSL, timeout=aiohttp.ClientTimeout(total=6)) as r:
             if r.status != 200:
+                nasdaq_failed()
                 return None
             d = await r.json(content_type=None)
         data = d.get("data") or {}
@@ -1161,6 +1216,9 @@ async def fetch_institutional_holders(session, ticker, top=15):
             return None
         return {"inst_pct": (summ.get("SharesOutstandingPCT") or {}).get("value"),
                 "holders": holders}
+    except (aiohttp.ClientError, asyncio.TimeoutError):
+        nasdaq_failed()
+        return None
     except Exception:
         return None
 
