@@ -1078,9 +1078,17 @@ async def _cboe_option_chain(session, sym):
                                timeout=aiohttp.ClientTimeout(total=30)) as r:
             if r.status != 200:
                 return None
-            d = (await r.json(content_type=None)).get("data") or {}
+            j = await r.json(content_type=None)
+            d = j.get("data") or {}
     except Exception:
         return None
+    # Cboe only refreshes busy symbols: thin ones (GDXJ, SIL) can sit weeks old. Flag a
+    # file whose last underlying trade is >4 days back so nobody reads it as current.
+    asof = (d.get("last_trade_time") or j.get("timestamp") or "")[:10]
+    try:
+        stale = (datetime.now() - datetime.fromisoformat(asof)).days > 4
+    except ValueError:
+        stale = False
     opts = d.get("options") or []
     if not opts:
         return None
@@ -1109,9 +1117,11 @@ async def _cboe_option_chain(session, sym):
                     "vega": r3(_optnum(o.get("vega"))),
                     "iv": round(iv * 100, 1) if iv else None,   # 0 = Cboe had no IV
                     "oi": _optint(o.get("open_interest")), "volume": _optint(o.get("volume")),
+                    "prev": r3(_optnum(o.get("prev_day_close")), 3),
                     "dte": (datetime.fromisoformat(iso) - datetime.fromisoformat(today)).days}
     return {"symbol": sym, "underlyingPrice": _optnum(d.get("current_price")), "isDelayed": True,
-            "source": "Cboe (delayed ~15 min)",
+            "source": "Cboe (delayed ~15 min)" if not stale else f"Cboe · NOT CURRENT (as of {asof})",
+            "stale": stale, "asOf": asof,
             "expirations": [{"exp": e, "calls": [calls[k] for k in sorted(calls)], "puts": []}
                             for e, calls in sorted(exps.items()) if calls]}
 
@@ -1124,7 +1134,7 @@ async def fetch_option_chain(session, symbol, max_exps=None):
     if hit and (time.time() - hit[0]) < _OPT_TTL:
         return hit[1]
     cboe = await _cboe_option_chain(session, sym)
-    if cboe and cboe["expirations"]:
+    if cboe and cboe["expirations"] and not cboe.get("stale"):
         if max_exps:
             cboe["expirations"] = cboe["expirations"][:max_exps]
         _OPT_CACHE[sym] = (time.time(), cboe)
@@ -1163,6 +1173,10 @@ async def fetch_option_chain(session, symbol, max_exps=None):
     out = {"symbol": sym, "underlyingPrice": under, "isDelayed": True,
            "source": "Nasdaq (delayed ~15 min)", "expirations": []}
     if not rows:
+        if cboe and cboe["expirations"]:            # Nasdaq down: old Cboe (flagged stale)
+            if max_exps:                            #   beats an empty chain
+                cboe["expirations"] = cboe["expirations"][:max_exps]
+            return cboe
         return out                                  # not cached: retry next time
     now = datetime.now()
     cur = None

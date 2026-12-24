@@ -744,6 +744,72 @@ async def api_security(request):
     })
 
 
+# Robert's tracked option positions (bought 2026-12-24), pinned as cards atop OPTIONS.
+# entry = avg fill per option; iv = volatility implied by that fill (solved at fill time),
+# used to ESTIMATE value when no current exchange quote exists (Cboe's thin-symbol files
+# can be weeks old). Calls only.
+OPT_POSITIONS = [
+    {"ticker": "GDX", "exp": "2027-03-19", "strike": 90, "contracts": 30, "entry": 2.5633, "iv": 0.426, "opened": "2026-12-24"},
+    {"ticker": "SIL", "exp": "2027-04-16", "strike": 85, "contracts": 30, "entry": 3.498, "iv": 0.507, "opened": "2026-12-24"},
+    {"ticker": "GDXJ", "exp": "2027-03-19", "strike": 110, "contracts": 20, "entry": 4.20, "iv": 0.499, "opened": "2026-12-24"},
+]
+
+
+async def _opt_position_card(s, p):
+    chain, fund = await asyncio.gather(td.fetch_option_chain(s, p["ticker"]),
+                                       td.fetch_fundamentals(s, p["ticker"]),
+                                       return_exceptions=True)
+    chain = chain if isinstance(chain, dict) else {}
+    fund = fund if isinstance(fund, dict) else {}
+    num = lambda v: float(str(v).replace(",", "").replace("%", "").replace("+", ""))  # noqa: E731
+    try:
+        S, chg = num(fund.get("Last")), num(fund.get("Change") or 0)
+    except (TypeError, ValueError):
+        S, chg = chain.get("underlyingPrice"), 0.0
+    K, n, entry = p["strike"], p["contracts"], p["entry"]
+    days = max((datetime.fromisoformat(p["exp"]) - datetime.now()).days, 0)
+    c = None
+    if not chain.get("stale"):
+        for e in chain.get("expirations") or []:
+            if e["exp"] == p["exp"]:
+                c = next((x for x in e["calls"] if abs(x["strike"] - K) < 1e-6), None)
+    now = prev = delta = None
+    basis = "quote"
+    if c:
+        bid, ask, last = c.get("bid"), c.get("ask"), c.get("last")
+        now = (bid + ask) / 2 if bid is not None and ask else last
+        prev, delta = c.get("prev"), c.get("delta")
+    if now is None and S:                     # no current quote -> model from live ETF price
+        basis = "estimate"
+        T = days / 365.0
+        r = td._bs("c", S, K, T, td._OPT_R, p["iv"])
+        rp = td._bs("c", S - chg, K, T + 1 / 365.0, td._OPT_R, p["iv"]) if chg else r
+        if r:
+            now, delta = r[0], r[1]
+            prev = rp[0] if rp else None
+    cost = entry * 100 * n
+    val = now * 100 * n if now is not None else None
+    be = K + entry
+    return {**{k: p[k] for k in ("ticker", "exp", "strike", "contracts", "entry")},
+            "under": S, "underChg": chg, "underChgPct": (chg / (S - chg) * 100) if S and chg else 0.0,
+            "now": now, "prev": prev, "bid": c.get("bid") if c else None, "ask": c.get("ask") if c else None,
+            "delta": delta, "cost": cost, "value": val,
+            "pl": (val - cost) if val is not None else None,
+            # bought today -> today's move is measured from the fill, not yesterday's close
+            "dayPl": ((now - (entry if p.get("opened") == datetime.now().strftime("%Y-%m-%d") else prev)) * 100 * n)
+                     if now is not None and prev is not None else None,
+            "breakeven": be, "toBreakevenPct": ((be / S - 1) * 100) if S else None,
+            "days": days, "basis": basis,
+            "source": chain.get("source") if basis == "quote" else "estimate from live ETF price (no current option quote)"}
+
+
+async def api_optpositions(request):
+    """Live cards for OPT_POSITIONS: value, P&L, today's move, distance to break-even."""
+    s = request.app["session"]
+    cards = await asyncio.gather(*(_opt_position_card(s, p) for p in OPT_POSITIONS))
+    return web.json_response({"positions": cards})
+
+
 async def api_options(request):
     """Full option chain (calls+puts, all expirations, greeks/IV/OI) for a ticker,
     from Schwab's READ-ONLY Market Data API. Returns configured:false until the one-time
@@ -756,6 +822,12 @@ async def api_options(request):
             chain.setdefault("source", "Schwab (real-time)")
         else:                                           # free default: Nasdaq (delayed) + BS greeks
             chain = await td.fetch_option_chain(s, ticker)
+            if chain.get("stale"):                      # old Cboe file: show today's ETF price
+                try:
+                    f = await td.fetch_fundamentals(s, ticker)
+                    chain["underlyingPrice"] = float(str(f.get("Last")).replace(",", ""))
+                except Exception:
+                    pass
         chain["configured"] = True
         return web.json_response(chain)
     except Exception as e:
@@ -3933,6 +4005,7 @@ def make_app():
     app.router.add_get("/api/chart", api_chart)
     app.router.add_get("/api/security", api_security)
     app.router.add_get("/api/indexstats", api_indexstats)
+    app.router.add_get("/api/optpositions", api_optpositions)
     app.router.add_get("/api/symsearch", api_symsearch)
     app.router.add_get("/api/financials", api_financials)
     app.router.add_get("/api/options", api_options)
